@@ -13,50 +13,98 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@v4
 
       - name: Configure MSVC
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Build Visual Studio solution
-        if: ${{ hashFiles('**/*.sln') != '' }}
+      - name: Find project files
+        id: files
         shell: pwsh
         run: |
-          $solution = Get-ChildItem -Path . -Filter *.sln -Recurse |
-            Where-Object { $_.FullName -notmatch '\\(build|out|\.git)\\' } |
+          $excluded = '\\(build|out|\.git|\.vs)\\'
+
+          $solution = Get-ChildItem -Path . -Filter *.sln -Recurse -File |
+            Where-Object { $_.FullName -notmatch $excluded } |
             Select-Object -First 1
 
-          if (-not $solution) {
-            throw "Solution file not found."
+          $project = Get-ChildItem -Path . -Filter *.vcxproj -Recurse -File |
+            Where-Object { $_.FullName -notmatch $excluded } |
+            Select-Object -First 1
+
+          $cmake = Get-ChildItem -Path . -Filter CMakeLists.txt -Recurse -File |
+            Where-Object { $_.FullName -notmatch $excluded } |
+            Select-Object -First 1
+
+          if ($solution) {
+            "type=sln" >> $env:GITHUB_OUTPUT
+            "path=$($solution.FullName)" >> $env:GITHUB_OUTPUT
+          }
+          elseif ($project) {
+            "type=vcxproj" >> $env:GITHUB_OUTPUT
+            "path=$($project.FullName)" >> $env:GITHUB_OUTPUT
+          }
+          elseif ($cmake) {
+            "type=cmake" >> $env:GITHUB_OUTPUT
+            "path=$($cmake.DirectoryName)" >> $env:GITHUB_OUTPUT
+          }
+          else {
+            $sources = Get-ChildItem -Path . -Include *.cpp,*.cc,*.cxx -Recurse -File |
+              Where-Object { $_.FullName -notmatch $excluded }
+
+            if ($sources) {
+              "type=source" >> $env:GITHUB_OUTPUT
+            }
+            else {
+              throw "No .sln, .vcxproj, CMakeLists.txt, or C++ source files found."
+            }
           }
 
-          msbuild $solution.FullName /m /p:Configuration=Release /p:Platform=x64 /verbosity:minimal
+      - name: Build Visual Studio solution
+        if: steps.files.outputs.type == 'sln'
+        shell: pwsh
+        run: |
+          msbuild "${{ steps.files.outputs.path }}" `
+            /m `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /verbosity:minimal
 
       - name: Build Visual Studio project
-        if: ${{ hashFiles('**/*.sln') == '' && hashFiles('**/*.vcxproj') != '' }}
+        if: steps.files.outputs.type == 'vcxproj'
         shell: pwsh
         run: |
-          $project = Get-ChildItem -Path . -Filter *.vcxproj -Recurse |
-            Where-Object { $_.FullName -notmatch '\\(build|out|\.git)\\' } |
-            Select-Object -First 1
-
-          if (-not $project) {
-            throw "Visual Studio project file not found."
-          }
-
-          msbuild $project.FullName /m /p:Configuration=Release /p:Platform=x64 /verbosity:minimal
+          msbuild "${{ steps.files.outputs.path }}" `
+            /m `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /verbosity:minimal
 
       - name: Build CMake project
-        if: ${{ hashFiles('**/*.sln') == '' && hashFiles('**/*.vcxproj') == '' && hashFiles('**/CMakeLists.txt') != '' }}
+        if: steps.files.outputs.type == 'cmake'
         shell: pwsh
         run: |
-          cmake -S . -B build -A x64
+          cmake -S "${{ steps.files.outputs.path }}" -B build -A x64
           cmake --build build --config Release --parallel
 
-      - name: No project file found
-        if: ${{ hashFiles('**/*.sln') == '' && hashFiles('**/*.vcxproj') == '' && hashFiles('**/CMakeLists.txt') == '' }}
+      - name: Build C++ source files directly
+        if: steps.files.outputs.type == 'source'
         shell: pwsh
         run: |
-          throw "No .sln, .vcxproj, or CMakeLists.txt found. Add a C++ project file first."
+          $excluded = '\\(build|out|\.git|\.vs)\\'
+          $sources = Get-ChildItem -Path . -Include *.cpp,*.cc,*.cxx -Recurse -File |
+            Where-Object { $_.FullName -notmatch $excluded } |
+            ForEach-Object { $_.FullName }
+
+          if (-not $sources) {
+            throw "No C++ source files found."
+          }
+
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+
+          # This expects the source files to form one executable
+          # and one of them to define main().
+          cl.exe /nologo /std:c++17 /EHsc /O2 $sources /Fe:build\app.exe
