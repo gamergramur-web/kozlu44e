@@ -1,4 +1,4 @@
-name: Build
+name: Build C++
 
 on:
   push:
@@ -10,15 +10,53 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
 
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - name: Configure MSVC
+        uses: ilammy/msvc-dev-cmd@v1
         with:
-          node-version: 20
-          cache: npm
+          arch: x64
 
-      - run: npm ci
-      - run: npm run build
+      - name: Build Visual Studio solution
+        if: ${{ hashFiles('**/*.sln') != '' }}
+        shell: pwsh
+        run: |
+          $solution = Get-ChildItem -Path . -Filter *.sln -Recurse |
+            Where-Object { $_.FullName -notmatch '\\(build|out|\.git)\\' } |
+            Select-Object -First 1
+
+          if (-not $solution) {
+            throw "Solution file not found."
+          }
+
+          msbuild $solution.FullName /m /p:Configuration=Release /p:Platform=x64 /verbosity:minimal
+
+      - name: Build Visual Studio project
+        if: ${{ hashFiles('**/*.sln') == '' && hashFiles('**/*.vcxproj') != '' }}
+        shell: pwsh
+        run: |
+          $project = Get-ChildItem -Path . -Filter *.vcxproj -Recurse |
+            Where-Object { $_.FullName -notmatch '\\(build|out|\.git)\\' } |
+            Select-Object -First 1
+
+          if (-not $project) {
+            throw "Visual Studio project file not found."
+          }
+
+          msbuild $project.FullName /m /p:Configuration=Release /p:Platform=x64 /verbosity:minimal
+
+      - name: Build CMake project
+        if: ${{ hashFiles('**/*.sln') == '' && hashFiles('**/*.vcxproj') == '' && hashFiles('**/CMakeLists.txt') != '' }}
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64
+          cmake --build build --config Release --parallel
+
+      - name: No project file found
+        if: ${{ hashFiles('**/*.sln') == '' && hashFiles('**/*.vcxproj') == '' && hashFiles('**/CMakeLists.txt') == '' }}
+        shell: pwsh
+        run: |
+          throw "No .sln, .vcxproj, or CMakeLists.txt found. Add a C++ project file first."
